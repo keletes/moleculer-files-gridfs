@@ -1,4 +1,4 @@
-# Security updates only: version-update PRs are disabled (limit 0), Dependabot security PRs stay.
+# Security updates only, grouped: version-update PRs are disabled (limit 0); one grouped security PR per ecosystem.
 version: 2
 registries:
   npm-github:
@@ -15,6 +15,11 @@ updates:
     commit-message:
       prefix: "fix(deps)"
       prefix-development: "chore(deps)"
+    groups:
+      security:
+        applies-to: security-updates
+        patterns: ["*"]
+        update-types: [minor, patch]
   - package-ecosystem: github-actions
     directory: /
     schedule:
@@ -22,3 +27,8 @@ updates:
     open-pull-requests-limit: 0
     commit-message:
       prefix: "fix(deps)"
+    groups:
+      security:
+        applies-to: security-updates
+        patterns: ["*"]
+        update-types: [minor, patch]
