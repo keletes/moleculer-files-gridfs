@@ -17,7 +17,7 @@ yarn test         # jest against a real throwaway mongod (mongodb-memory-server)
 yarn build        # tsc -> dist/
 ```
 
-CI (`verify.yml`) runs `verify` plus `test` on ubuntu x64 and ubuntu-24.04-arm; all three are required checks on `master`.
+CI (`verify.yml`) runs `verify` plus `test` on ubuntu x64 and ubuntu-24.04-arm; all three are required checks on `master`. Dependabot (`.github/dependabot.yml`) opens security update PRs only (`open-pull-requests-limit: 0`), titled `fix(deps)`/`chore(deps)` to pass the PR-title check.
 
 ## Conventions
 
