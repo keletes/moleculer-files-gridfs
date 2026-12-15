@@ -4,7 +4,7 @@ import { Errors, ServiceBroker } from "moleculer";
 import type { Service } from "moleculer";
 import FilesService, { FileNotFoundError } from "@keletes/moleculer-files";
 import { MongoClient } from "mongodb";
-import GridFSAdapter from "../../src";
+import GridFSAdapter, { VersionConflictError } from "../../src";
 
 const readAll = async (stream: NodeJS.ReadableStream) => {
 	const chunks: Buffer[] = [];
@@ -304,6 +304,98 @@ describe("moleculer-files-gridfs", () => {
 			expect((await adapter.find({})).map((f) => f.filename).sort()).toEqual(["docs.b/x.txt", "docsXb/y.txt", "docs/b.txt"].sort());
 			expect(await adapter.db.collection(`${bucket}.chunks`).countDocuments()).toBe(3);
 			expect(await adapter.removeMany([])).toEqual([]);
+		});
+	});
+
+	describe("version fencing", () => {
+		const put = (name: string, content: string, meta: Record<string, unknown> = {}) =>
+			adapter.save(Readable.from([Buffer.from(content)]), { filename: name, ...meta });
+		const chunks = () => adapter.db.collection(`${bucket}.chunks`).countDocuments();
+		const files = () => adapter.db.collection(`${bucket}.files`);
+
+		it("creates the unique partial index; versionless duplicates do not block it", async () => {
+			const index = (await files().indexes()).find((i) => i.unique);
+			expect(index).toMatchObject({ key: { filename: 1, "metadata.version": 1 }, partialFilterExpression: { "metadata.version": { $exists: true } } });
+			await files().insertMany([{ filename: "legacy" }, { filename: "legacy" }]);
+			await broker.stop();
+			await expect(start(bucket)).resolves.toBeUndefined();
+			expect(await files().countDocuments({ filename: "legacy" })).toBe(2);
+		});
+
+		it("create-only (\"0\") saves when absent and conflicts when present", async () => {
+			const first = await put("c.txt", "a", { expectedVersion: "0" });
+			expect(first.metadata).not.toHaveProperty("expectedVersion");
+			expect(first.metadata?.version).toBe("1");
+			const err = await put("c.txt", "b", { expectedVersion: 0 }).catch((e) => e);
+			expect(err).toBeInstanceOf(VersionConflictError);
+			expect(err).toMatchObject({ code: 409, filename: "c.txt", expectedVersion: "0", currentVersion: "1" });
+			expect(await adapter.find({ filename: "c.txt" })).toHaveLength(1);
+			expect(await chunks()).toBe(1);
+		});
+
+		it("saves on a matching expectedVersion and conflicts on a mismatch", async () => {
+			await put("m.txt", "a");
+			const ok = await put("m.txt", "b", { expectedVersion: 1 });
+			expect(ok.metadata?.version).toBe("2");
+			expect((await adapter.stat("m.txt"))?.metadata).not.toHaveProperty("expectedVersion");
+			await expect(put("m.txt", "c", { expectedVersion: "1" })).rejects.toMatchObject({ code: 409, expectedVersion: "1", currentVersion: "2" });
+			await expect(put("absent.txt", "c", { expectedVersion: "3" })).rejects.toMatchObject({ code: 409, currentVersion: "0" });
+		});
+
+		it("two concurrent saves never share a version; the loser conflicts and leaves no chunks", async () => {
+			const results = await Promise.allSettled(Array.from({ length: 6 }, (_, i) => put("race.txt", `x${i}`)));
+			const versions = (await adapter.find({ filename: "race.txt" })).map((f) => f.metadata?.version);
+			expect(new Set(versions).size).toBe(versions.length);
+			const ok = results.filter((r) => r.status === "fulfilled").length;
+			expect(versions).toHaveLength(ok);
+			for (const r of results) if (r.status === "rejected") expect(r.reason).toBeInstanceOf(VersionConflictError);
+			expect(await chunks()).toBe(ok);
+		});
+
+		it("losing the race at the index conflicts and aborts the upload", async () => {
+			await put("lost.txt", "a");
+			// Stale read: both writers saw "no revision" and chose version 1
+			const spy = jest.spyOn(adapter as never, "newest" as never);
+			spy.mockResolvedValueOnce({ latest: undefined, version: "0" } as never);
+			const err = await put("lost.txt", "b").catch((e) => e);
+			expect(err).toBeInstanceOf(VersionConflictError);
+			expect(err).toMatchObject({ code: 409, filename: "lost.txt", currentVersion: "1" });
+			expect(await adapter.find({ filename: "lost.txt" })).toHaveLength(1);
+			expect(await chunks()).toBe(1);
+		});
+
+		it("restore saves an old revision again as a new one", async () => {
+			await put("r.txt", "one", { tag: "a" });
+			await put("r.txt", "two", { tag: "b" });
+			const restored = await adapter.restore("r.txt", 1, { note: "x" });
+			expect(restored.metadata).toMatchObject({ version: "3", restoredFrom: "1", tag: "a", note: "x" });
+			expect((await get("r.txt")).toString()).toBe("one");
+			await expect(adapter.restore("r.txt", "1", { expectedVersion: 2 })).rejects.toMatchObject({ code: 409, currentVersion: "3" });
+			await expect(adapter.restore("r.txt", "9")).rejects.toBeInstanceOf(FileNotFoundError);
+		});
+
+		it("rename moves every revision and refuses an existing target", async () => {
+			await put("a.txt", "1");
+			await put("a.txt", "2");
+			await put("b.txt", "x");
+			const err = await adapter.rename("a.txt", "b.txt").catch((e) => e);
+			expect(err).toBeInstanceOf(VersionConflictError);
+			expect(err).toMatchObject({ code: 409, filename: "b.txt", expectedVersion: "0", currentVersion: "1" });
+			await expect(adapter.rename("a.txt", "n.txt", { expectedVersion: 1 })).rejects.toMatchObject({ code: 409, currentVersion: "2" });
+			await expect(adapter.rename("nope", "n.txt")).rejects.toBeInstanceOf(FileNotFoundError);
+			expect(await adapter.rename("a.txt", "n.txt", { expectedVersion: "2" })).toEqual({ filename: "n.txt" });
+			expect((await adapter.find({ filename: "n.txt" })).map((f) => f.metadata?.version)).toEqual(["2", "1"]);
+			expect(await adapter.find({ filename: "a.txt" })).toHaveLength(0);
+			expect((await get("n.txt")).toString()).toBe("2");
+		});
+
+		it("removeMany([name]) deletes every revision of a file and its chunks", async () => {
+			await put("d.txt", "1");
+			await put("d.txt", "2");
+			await put("keep.txt", "k");
+			expect(await adapter.removeMany(["d.txt"])).toEqual(["d.txt"]);
+			expect(await adapter.find({ filename: "d.txt" })).toHaveLength(0);
+			expect(await chunks()).toBe(1);
 		});
 	});
 

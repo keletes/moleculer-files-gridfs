@@ -49,6 +49,19 @@ After connecting, `this.adapter.client`, `.db` and `.bucketFS` are the driver ob
 - **Streams.** `save` pipes with backpressure; if the source stream fails the half-written upload (chunks) is aborted. `get` returns the driver's download stream; read errors are emitted on it.
 - `disconnect` closes the MongoDB client.
 
+### Version fencing and whole-file operations
+
+- **Unique index.** `connect()` creates (idempotently) a unique index on `{ filename, metadata.version }` in `<bucket>.files`, partial: only documents that have a `metadata.version`, so legacy versionless
+  documents never block it. If it cannot be built because duplicates already exist, an error is logged and the adapter keeps working without it (the `expectedVersion` check still applies, but two racing saves are then no longer refused).
+- **`save(stream, { expectedVersion })`.** `expectedVersion` (string or number, never stored in the metadata): `"0"` requires that no revision of the name exists, `"N"` that the newest revision is N, absent means no check.
+  A failed check, or losing the race for the next revision at the unique index, throws `VersionConflictError` and aborts the upload, leaving no chunks.
+- **`VersionConflictError`** (exported): `code` 409, type `ERR_VERSION_CONFLICT`, with `filename`, `expectedVersion` and `currentVersion` (`"0"` when the file does not exist), also in `data`.
+- **`restore(filename, version, meta?)`.** Saves the bytes of that revision again as a new revision; its metadata is the old revision's merged with `meta`, plus `restoredFrom: version`. It goes through `save`, so numbering and
+  `meta.expectedVersion` apply. An unknown revision throws `FileNotFoundError`.
+- **`rename(filename, newFilename, { expectedVersion? })`.** Moves every revision to the new name with one `updateMany`; resolves to `{ filename: newFilename }`. Throws `FileNotFoundError` when the source has no revision and
+  `VersionConflictError` when `newFilename` already has any revision (reported with `expectedVersion: "0"`) or when `expectedVersion` is not the newest revision of the source.
+- **Removing a whole file.** `removeMany([filename])` deletes every revision of the file and its chunks.
+
 ### Changes from 0.1.x
 
 Same public API (default export, `bucketFS`/`db`/`client`). Fixes: `updateById` (used by the `update` action) crashed on the id string; `remove` did not await the deletion
