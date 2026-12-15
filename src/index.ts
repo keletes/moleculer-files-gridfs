@@ -5,6 +5,7 @@ import type { CollationOptions, Db, Document, Filter, GridFSFile, MongoClientOpt
 import mime from "mime-types";
 import { Errors } from "moleculer";
 import type { Service, ServiceBroker } from "moleculer";
+import { FileNotFoundError } from "@keletes/moleculer-files";
 import type { AdapterSchema, FileDetails, QueryParams } from "@keletes/moleculer-files";
 
 const { MoleculerError, ServiceSchemaError } = Errors;
@@ -21,6 +22,24 @@ const sorted = (sort: Sort, extra: { limit?: number; skip?: number } = {}) => ({
 	...extra,
 	...(typeof sort === "object" && "metadata.version" in sort ? { collation: NUMERIC } : {}),
 });
+
+/** Thrown when a revision check (`expectedVersion`) fails, or when another writer took the revision first. */
+export class VersionConflictError extends MoleculerError {
+	constructor(
+		public filename: string,
+		public expectedVersion: string,
+		public currentVersion: string,
+	) {
+		super(
+			`Version conflict on "${filename}": expected ${expectedVersion}, current ${currentVersion}`,
+			409,
+			"ERR_VERSION_CONFLICT",
+			{ filename, expectedVersion, currentVersion },
+		);
+	}
+}
+
+const isDuplicateKey = (err: unknown) => (err as { code?: number } | null)?.code === 11000;
 
 const escapeRegExp = (text: string) => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
@@ -74,6 +93,15 @@ export class GridFSAdapter implements AdapterSchema {
 		this.db = client.db(this.dbName ?? client.options.dbName);
 		this.bucketFS = new GridFSBucket(this.db, { bucketName: this.bucketName });
 
+		// Two saves of one name must never share a revision. Partial, so documents without a version never block it.
+		// With existing duplicates it cannot be built: log it and go on, the fence then relies on the check alone.
+		await this.files
+			.createIndex(
+				{ filename: 1, "metadata.version": 1 },
+				{ unique: true, partialFilterExpression: { "metadata.version": { $exists: true } } },
+			)
+			.catch((err) => this.service.logger.error("Could not create the unique (filename, metadata.version) index.", err));
+
 		this.service.logger.info("GridFS adapter has connected successfully.");
 
 		/* istanbul ignore next */
@@ -87,6 +115,24 @@ export class GridFSAdapter implements AdapterSchema {
 	}
 
 	/** Splits the action params into the GridFS filter and the paging/sorting options. */
+	private get files() {
+		return this.db.collection(`${this.bucketName}.files`);
+	}
+
+	/** Newest revision of `filename` and its version as a string (`"0"` when there is none). */
+	private async newest(filename: string) {
+		const [latest] = await this.bucketFS.find({ filename }, sorted(LATEST_FIRST, { limit: 1 })).toArray();
+		return { latest, version: latest ? String(parseInt(latest.metadata?.version) || 0) : "0" };
+	}
+
+	/** Throws `VersionConflictError` unless the newest revision of `filename` is `expected` (`"0"`: there is none). */
+	private async fence(filename: string, expected: string | number) {
+		const want = String(expected);
+		const { latest, version } = await this.newest(filename);
+		if (want === "0" ? latest : version !== want) throw new VersionConflictError(filename, want, version);
+		return version;
+	}
+
 	private parse(params: QueryParams = {}) {
 		const filter: Record<string, unknown> = {};
 		for (const [key, value] of Object.entries(params)) {
@@ -133,13 +179,13 @@ export class GridFSAdapter implements AdapterSchema {
 			...(limit ? [{ $limit: limit }] : []),
 			{ $replaceRoot: { newRoot: { $mergeObjects: ["$file", { _id: "$_id" }] } } },
 		];
-		return this.db.collection(`${this.bucketName}.files`).aggregate(pipeline, { collation: NUMERIC }).toArray() as Promise<GridFSFile[]>;
+		return this.files.aggregate(pipeline, { collation: NUMERIC }).toArray() as Promise<GridFSFile[]>;
 	}
 
 	/** Number of file entries (revisions included) matching the filter in `params`. */
 	async count(params?: QueryParams): Promise<number> {
 		const { filter } = this.parse(params);
-		return this.db.collection(`${this.bucketName}.files`).countDocuments(filter as Document);
+		return this.files.countDocuments(filter as Document);
 	}
 
 	/** Download stream of the latest file matching the query, `undefined` when there is none. */
@@ -170,6 +216,10 @@ export class GridFSAdapter implements AdapterSchema {
 	 * Stores the stream as `meta.filename` (else `meta.id`, else a random UUID). An existing name gets a new
 	 * revision: `metadata.version` is the previous one plus one. `meta` becomes the file's `metadata` (and is
 	 * annotated with `version`). Resolves to the stored revision's details (`id` is its GridFS `_id`).
+	 *
+	 * `meta.expectedVersion` (string or number, never stored) fences the write: `"0"` requires that no revision of
+	 * the name exists, `"N"` that the newest is N. A failed check, or losing the race for the next revision at the
+	 * unique index, throws `VersionConflictError` and leaves no chunks behind.
 	 */
 	async save(entity: NodeJS.ReadableStream, meta: Document = {}): Promise<FileDetails> {
 		if (!isReadable(entity)) throw new MoleculerError("Entity is not a stream", 400, "E_BAD_REQUEST");
@@ -178,9 +228,11 @@ export class GridFSAdapter implements AdapterSchema {
 		const contentType = meta.contentType || mime.lookup(filename) || undefined;
 
 		delete meta.$multipart;
+		const { expectedVersion } = meta;
+		delete meta.expectedVersion;
 
-		const [latest] = await this.bucketFS.find({ filename }, sorted(LATEST_FIRST, { limit: 1 })).toArray();
-		meta.version = latest ? String((parseInt(latest.metadata?.version) || 0) + 1) : "1";
+		const current = expectedVersion === undefined ? (await this.newest(filename)).version : await this.fence(filename, expectedVersion);
+		meta.version = String(parseInt(current) + 1);
 
 		const upload = this.bucketFS.openUploadStream(filename, { metadata: meta, contentType });
 		try {
@@ -188,9 +240,42 @@ export class GridFSAdapter implements AdapterSchema {
 		} catch (err) {
 			// Do not leave the chunks of a half-written file behind
 			await upload.abort().catch(() => undefined);
-			throw err;
+			if (!isDuplicateKey(err)) throw err;
+			// The files document was refused after the chunks were written
+			await this.db.collection(`${this.bucketName}.chunks`).deleteMany({ files_id: upload.id });
+			throw new VersionConflictError(filename, String(expectedVersion ?? current), (await this.newest(filename)).version);
 		}
 		return { id: upload.id.toHexString(), filename, contentType, size: upload.length, metadata: meta };
+	}
+
+	/**
+	 * Saves the bytes of revision `version` of `filename` again as a new revision, with that revision's metadata
+	 * merged with `meta` and `restoredFrom: version`. It goes through `save`, so numbering and `meta.expectedVersion`
+	 * apply. Throws `FileNotFoundError` when the revision does not exist.
+	 */
+	async restore(filename: string, version: string | number, meta: Document = {}): Promise<FileDetails> {
+		const [file] = await this.bucketFS.find({ filename, "metadata.version": String(version) }, { limit: 1 }).toArray();
+		if (!file) throw new FileNotFoundError(`${filename}@${version}`);
+		return this.save(this.bucketFS.openDownloadStream(file._id), { ...file.metadata, ...meta, filename, restoredFrom: String(version) });
+	}
+
+	/**
+	 * Moves every revision of `filename` to `newFilename` in one update. Throws `FileNotFoundError` when
+	 * `filename` has no revision, and `VersionConflictError` when `newFilename` already has one (reported as
+	 * expected `"0"`) or when `expectedVersion` is not the newest revision of `filename`.
+	 */
+	async rename(filename: string, newFilename: string, { expectedVersion }: { expectedVersion?: string | number } = {}) {
+		if (expectedVersion !== undefined) await this.fence(filename, expectedVersion);
+		else if (!(await this.newest(filename)).latest) throw new FileNotFoundError(filename);
+		const target = await this.newest(newFilename);
+		if (target.latest) throw new VersionConflictError(newFilename, "0", target.version);
+		try {
+			await this.files.updateMany({ filename }, { $set: { filename: newFilename } });
+		} catch (err) {
+			if (isDuplicateKey(err)) throw new VersionConflictError(newFilename, "0", (await this.newest(newFilename)).version);
+			throw err;
+		}
+		return { filename: newFilename };
 	}
 
 	/** New revision of the file `id` (moleculer-files passes the id; a metadata object is accepted too). */
@@ -229,7 +314,7 @@ export class GridFSAdapter implements AdapterSchema {
 		if (files.length === 0) return [];
 		const ids = files.map((f) => f._id);
 		// `files` first: a failure in between leaves orphan chunks, never a listed file without its data
-		await this.db.collection(`${this.bucketName}.files`).deleteMany({ _id: { $in: ids } });
+		await this.files.deleteMany({ _id: { $in: ids } });
 		await this.db.collection(`${this.bucketName}.chunks`).deleteMany({ files_id: { $in: ids } });
 		return [...new Set(files.map((f) => f.filename))];
 	}
